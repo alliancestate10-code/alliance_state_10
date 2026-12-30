@@ -1,0 +1,190 @@
+name: APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Build web app
+        run: |
+          set -euo pipefail
+          source_zip="$(find . -maxdepth 1 -type f -name 'ensis-lunae-source*.zip' -print -quit)"
+          if [ -z "$source_zip" ]; then
+            echo "Could not find ensis-lunae-source*.zip in the repository root" >&2
+            exit 1
+          fi
+          unzip -q -o "$source_zip" -d app
+          cd app
+          npm ci
+          python3 -m pip install --break-system-packages pillow
+          npm run build:preview
+
+      - name: Build and sign APK
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          PLATFORM="$(find "$ANDROID_HOME/platforms" -mindepth 1 -maxdepth 1 -type d -name 'android-*' ! -name '*-ext*' | sort -V | tail -1)"
+          SDK="$PLATFORM/android.jar"
+          test -x "$BT/aapt2"
+          test -x "$BT/d8"
+          test -f "$SDK"
+          mkdir -p apk/res/mipmap-xxxhdpi apk/assets apk/classes apk/dex
+          cp -r app/dist-preview apk/assets/www
+          cp app/public/icon-512.png apk/res/mipmap-xxxhdpi/ic_launcher.png
+          if [ -f url.txt ]; then cp url.txt apk/assets/; fi
+
+          cat > apk/AndroidManifest.xml <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ensis.lunae">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Ensis Lunae" android:icon="@mipmap/ic_launcher"
+                android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+                android:enableOnBackInvokedCallback="false">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+                  android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          XML
+
+          cat > apk/MainActivity.java <<'JAVA'
+          package com.ensis.lunae;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.webkit.*;
+          import java.io.*;
+          import java.util.Scanner;
+
+          public class MainActivity extends Activity {
+            static final String LOCAL = "appassets.androidplatform.net";
+            WebView web;
+            ValueCallback<Uri[]> picked;
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              String url = read("url.txt").trim();
+              final String home = url.startsWith("https://") ? url : "https://" + LOCAL + "/index.html";
+              final String host = Uri.parse(home).getHost();
+              web = new WebView(this);
+              web.setBackgroundColor(0xFF08070D);
+              WebSettings s = web.getSettings();
+              s.setJavaScriptEnabled(true);
+              s.setDomStorageEnabled(true);
+              s.setDatabaseEnabled(true);
+              web.setWebViewClient(new WebViewClient() {
+                @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                  if (!LOCAL.equals(r.getUrl().getHost())) return null;
+                  String p = r.getUrl().getPath();
+                  if (p == null || p.equals("/")) p = "/index.html";
+                  try {
+                    return new WebResourceResponse(mime(p), "utf-8", getAssets().open("www" + p));
+                  } catch (IOException e) {
+                    return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found", null,
+                        new ByteArrayInputStream(new byte[0]));
+                  }
+                }
+                @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                  Uri u = r.getUrl();
+                  String sc = u.getScheme();
+                  if (!r.isForMainFrame() || host.equals(u.getHost()) || "blob".equals(sc) || "data".equals(sc))
+                    return false;
+                  try { startActivity(new Intent(Intent.ACTION_VIEW, u)); } catch (Exception e) { }
+                  return true;
+                }
+              });
+              web.setWebChromeClient(new WebChromeClient() {
+                @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                  if (picked != null) picked.onReceiveValue(null);
+                  picked = cb;
+                  try {
+                    Intent i = p.createIntent();
+                    i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, p.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE);
+                    startActivityForResult(i, 1);
+                  } catch (Exception e) { picked = null; return false; }
+                  return true;
+                }
+              });
+              setContentView(web);
+              web.loadUrl(home);
+            }
+
+            @Override protected void onActivityResult(int code, int result, Intent data) {
+              if (picked == null) return;
+              Uri[] out = WebChromeClient.FileChooserParams.parseResult(result, data);
+              if (result == RESULT_OK && data != null && data.getClipData() != null) {
+                out = new Uri[data.getClipData().getItemCount()];
+                for (int i = 0; i < out.length; i++) out[i] = data.getClipData().getItemAt(i).getUri();
+              }
+              picked.onReceiveValue(out);
+              picked = null;
+            }
+
+            @Override public void onBackPressed() {
+              if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+            }
+
+            String read(String name) {
+              try (InputStream in = getAssets().open(name)) {
+                return new Scanner(in, "UTF-8").useDelimiter("\\A").next();
+              } catch (Exception e) { return ""; }
+            }
+
+            static String mime(String p) {
+              switch (p.substring(p.lastIndexOf('.') + 1)) {
+                case "html": return "text/html";
+                case "js": return "text/javascript";
+                case "css": return "text/css";
+                case "json": return "application/json";
+                case "svg": return "image/svg+xml";
+                case "png": return "image/png";
+                case "jpg": return "image/jpeg";
+                case "webp": return "image/webp";
+                case "woff2": return "font/woff2";
+                default: return "application/octet-stream";
+              }
+            }
+          }
+          JAVA
+
+          cd apk
+          "$BT/aapt2" compile --dir res -o res.zip
+          "$BT/aapt2" link -o base.apk -I "$SDK" --manifest AndroidManifest.xml -A assets res.zip \
+            --min-sdk-version 24 --target-sdk-version 34 \
+            --version-code "$GITHUB_RUN_NUMBER" --version-name 3.0.0
+          javac --release 8 -classpath "$SDK" -d classes MainActivity.java
+          "$BT/d8" --min-api 24 --lib "$SDK" --output dex $(find classes -name '*.class')
+          (cd dex && zip -q ../base.apk classes.dex)
+          "$BT/zipalign" -f -p 4 base.apk aligned.apk
+          SIGNING_PASS="$(openssl rand -hex 32)"
+          keytool -genkeypair -noprompt -keystore key.p12 -storetype PKCS12 \
+            -storepass "$SIGNING_PASS" -keypass "$SIGNING_PASS" -alias ensis-lunae \
+            -dname "CN=Ensis Lunae" -keyalg RSA -keysize 2048 -validity 36500
+          "$BT/apksigner" sign --ks key.p12 --ks-pass "pass:$SIGNING_PASS" \
+            --out ../ensis-lunae.apk aligned.apk
+          "$BT/apksigner" verify --verbose ../ensis-lunae.apk
+          rm -f key.p12
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ensis-lunae-apk
+          path: ensis-lunae.apk
+          if-no-files-found: error
+          retention-days: 7
